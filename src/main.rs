@@ -5,7 +5,7 @@ mod transcriber;
 mod ui;
 
 use anyhow::Result;
-use config::{load_env_config, BotMode};
+use config::load_env_config;
 use dialoguer::{theme::ColorfulTheme, Select};
 use std::path::Path;
 

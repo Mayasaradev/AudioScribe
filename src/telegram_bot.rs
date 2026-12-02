@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Input, Password, Select};
 use std::collections::HashMap;
 use std::error::Error;
@@ -10,8 +11,8 @@ use teloxide::{
     net::Download,
     prelude::*,
     types::{
-        CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
-        Message,
+        CallbackQuery, ChatId, FileId, InlineKeyboardButton, InlineKeyboardMarkup,
+        InputFile, Message,
     },
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -210,8 +211,10 @@ pub async fn run_telegram_bot(env: EnvConfig) -> Result<()> {
         .branch(
             Update::filter_message()
                 .branch(
-                    dptree::filter(|msg: Message| msg.text() == Some("/start"))
-                        .endpoint(start_handler),
+                    dptree::filter(|msg: Message| {
+                        msg.text().map(|t| t == "/start").unwrap_or(false)
+                    })
+                    .endpoint(start_handler),
                 )
                 .branch(
                     dptree::filter(|msg: Message| has_any_audio(&msg))
@@ -259,7 +262,7 @@ async fn audio_handler(
     env: EnvConfig,
     pending: Arc<AsyncMutex<HashMap<ChatId, PendingAudio>>>,
 ) -> HandlerResult {
-    let user_id = msg.from().map(|u| u.id.0 as i64).unwrap_or(0);
+    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
 
     if !is_allowed(&env, user_id) {
         bot.send_message(msg.chat.id, "Access denied. This bot is private.")
@@ -304,14 +307,16 @@ async fn callback_handler(
     let user_id = q.from.id.0 as i64;
 
     if !is_allowed(&env, user_id) {
-        q.answer("Access denied. This bot is private.").await?;
+        bot.answer_callback_query(q.id.clone())
+            .text("Access denied. This bot is private.")
+            .await?;
         return Ok(());
     }
 
     let data = q.data.clone().unwrap_or_default();
-    let chat_id = ChatId(user_id);
+    let chat_id = q.message.as_ref().map(|m| m.chat().id).unwrap_or(ChatId(user_id));
 
-    q.answer("").await?;
+    bot.answer_callback_query(q.id.clone()).await?;
 
     match data.as_str() {
         "menu:transcribe" => {
@@ -345,8 +350,11 @@ async fn callback_handler(
             let audio = pending.lock().await.remove(&chat_id);
 
             let Some(audio) = audio else {
-                bot.send_message(chat_id, "No pending audio. Please send an audio file first.")
-                    .await?;
+                bot.send_message(
+                    chat_id,
+                    "No pending audio. Please send an audio file first.",
+                )
+                .await?;
                 return Ok(());
             };
 
@@ -372,16 +380,21 @@ async fn callback_handler(
                 .to_string_lossy()
                 .to_string();
 
-            let formats: Vec<&str> = if fmt == "ALL" {
-                vec!["srt", "vtt", "txt", "json"]
+            let formats: Vec<String> = if fmt == "ALL" {
+                vec![
+                    "srt".to_string(),
+                    "vtt".to_string(),
+                    "txt".to_string(),
+                    "json".to_string(),
+                ]
             } else {
-                vec![fmt.to_lowercase().as_str()]
+                vec![fmt.to_lowercase()]
             };
 
             for ext in formats {
                 let out_path = tmp_dir.join(format!("{stem}.{ext}"));
 
-                let result = match ext {
+                let result = match ext.as_str() {
                     "srt" => write_srt(&transcript, &out_path),
                     "vtt" => write_vtt(&transcript, &out_path),
                     "txt" => write_txt(&transcript, &out_path),
@@ -413,9 +426,9 @@ fn is_allowed(env: &EnvConfig, user_id: i64) -> bool {
     }
 }
 
-fn extract_file_info(msg: &Message) -> Result<(String, String)> {
+fn extract_file_info(msg: &Message) -> Result<(FileId, String)> {
     if let Some(voice) = msg.voice() {
-        return Ok((voice.file_id.clone(), "voice.ogg".to_string()));
+        return Ok((voice.file.id.clone(), "voice.ogg".to_string()));
     }
 
     if let Some(audio) = msg.audio() {
@@ -423,7 +436,7 @@ fn extract_file_info(msg: &Message) -> Result<(String, String)> {
             .file_name
             .clone()
             .unwrap_or_else(|| "audio.mp3".to_string());
-        return Ok((audio.file_id.clone(), name));
+        return Ok((audio.file.id.clone(), name));
     }
 
     if let Some(doc) = msg.document() {
@@ -447,7 +460,7 @@ fn extract_file_info(msg: &Message) -> Result<(String, String)> {
             );
         }
 
-        return Ok((doc.file_id.clone(), name));
+        return Ok((doc.file.id.clone(), name));
     }
 
     bail!("No audio file found. Please send a voice message, audio file, or document.")
