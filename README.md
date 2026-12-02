@@ -39,7 +39,7 @@ Powered by `whisper-rs` (whisper.cpp) with the `ggml-large-v3-turbo-q5_0.bin` mo
 ## Build & Run
 
 ```bash
-git clone <your-repo-url> audioscribe
+git clone https://github.com/Mayasaradev/AudioScribe.git audioscribe
 cd audioscribe
 cargo run --release
 ```
