@@ -52,6 +52,10 @@ impl Transcriber {
     ) -> Result<Transcript> {
         let (audio, duration) = read_wav(wav_path)?;
 
+        if audio.is_empty() {
+            bail!("Audio contains no samples - file may be empty or silent");
+        }
+
         let mut state = self
             .ctx
             .create_state()
@@ -110,10 +114,21 @@ impl Transcriber {
 }
 
 pub fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
-    let status = std::process::Command::new("ffmpeg")
+    if !input.exists() {
+        bail!("Input file does not exist: {}", input.display());
+    }
+
+    let input_size = std::fs::metadata(input)?.len();
+    if input_size == 0 {
+        bail!("Input file is empty: {}", input.display());
+    }
+
+    let result = std::process::Command::new("ffmpeg")
+        .arg("-nostdin")
         .arg("-y")
         .arg("-i")
         .arg(input)
+        .arg("-vn")
         .arg("-ar")
         .arg("16000")
         .arg("-ac")
@@ -121,13 +136,42 @@ pub fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
         .arg("-c:a")
         .arg("pcm_s16le")
         .arg(output)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("Failed to run ffmpeg")?;
+        .output()
+        .context("Failed to spawn ffmpeg. Is it installed and in PATH?")?;
 
-    if !status.success() {
-        bail!("ffmpeg conversion failed for {}", input.display());
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let tail = lines
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let reason = if tail.is_empty() {
+            "no diagnostics".to_string()
+        } else {
+            tail
+        };
+        bail!(
+            "ffmpeg could not convert the audio ({}). {} - The file may be corrupted or in an unsupported container.",
+            result.status,
+            reason
+        );
+    }
+
+    if !output.exists() {
+        bail!("ffmpeg reported success but did not produce an output file");
+    }
+
+    let out_size = std::fs::metadata(output)?.len();
+    if out_size < 100 {
+        bail!("ffmpeg produced an empty/near-empty file - the input contains no audio stream");
     }
 
     Ok(())
@@ -138,6 +182,13 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, f64)> {
         .with_context(|| format!("Failed to open WAV file: {}", path.display()))?;
 
     let spec = reader.spec();
+
+    if spec.channels != 1 {
+        bail!("Expected mono WAV, got {} channels", spec.channels);
+    }
+    if spec.sample_rate != 16000 {
+        bail!("Expected 16 kHz WAV, got {} Hz", spec.sample_rate);
+    }
 
     let samples: Vec<i16> = reader
         .samples::<i16>()
@@ -235,7 +286,8 @@ pub fn write_srt(transcript: &Transcript, path: &Path) -> Result<()> {
         ));
     }
 
-    std::fs::write(path, out).with_context(|| format!("Failed to write SRT: {}", path.display()))?;
+    std::fs::write(path, out)
+        .with_context(|| format!("Failed to write SRT: {}", path.display()))?;
     Ok(())
 }
 
@@ -252,7 +304,8 @@ pub fn write_vtt(transcript: &Transcript, path: &Path) -> Result<()> {
         ));
     }
 
-    std::fs::write(path, out).with_context(|| format!("Failed to write VTT: {}", path.display()))?;
+    std::fs::write(path, out)
+        .with_context(|| format!("Failed to write VTT: {}", path.display()))?;
     Ok(())
 }
 
@@ -264,12 +317,14 @@ pub fn write_txt(transcript: &Transcript, path: &Path) -> Result<()> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    std::fs::write(path, text).with_context(|| format!("Failed to write TXT: {}", path.display()))?;
+    std::fs::write(path, text)
+        .with_context(|| format!("Failed to write TXT: {}", path.display()))?;
     Ok(())
 }
 
 pub fn write_json(transcript: &Transcript, path: &Path) -> Result<()> {
     let json = serde_json::to_string_pretty(transcript)?;
-    std::fs::write(path, json).with_context(|| format!("Failed to write JSON: {}", path.display()))?;
+    std::fs::write(path, json)
+        .with_context(|| format!("Failed to write JSON: {}", path.display()))?;
     Ok(())
 }

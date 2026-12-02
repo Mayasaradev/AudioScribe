@@ -2,9 +2,30 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tokio::io::AsyncWriteExt;
+
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] =
+    &["mp3", "wav", "m4a", "ogg", "flac", "opus"];
+
+pub fn is_supported_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| SUPPORTED_AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn infer_extension_from_mime(mime: &str) -> Option<&'static str> {
+    match mime.to_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" | "audio/opus" | "audio/x-opus+ogg" => Some("ogg"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BotMode {

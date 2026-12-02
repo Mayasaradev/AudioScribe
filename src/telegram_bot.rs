@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use teloxide::{
     dptree,
@@ -18,20 +19,26 @@ use teloxide::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::{
-    ensure_ffmpeg, ensure_model, load_env_config, mask_token, save_env_config, BotMode,
-    EnvConfig,
+    ensure_ffmpeg, ensure_model, infer_extension_from_mime, is_supported_audio_extension,
+    load_env_config, mask_token, save_env_config, BotMode, EnvConfig,
+    SUPPORTED_AUDIO_EXTENSIONS,
 };
 use crate::transcriber::{
-    write_json, write_srt, write_txt, write_vtt, Transcriber,
+    convert_to_wav, write_json, write_srt, write_txt, write_vtt, Transcriber, Transcript,
 };
 use crate::ui;
 
 type HandlerResult = Result<(), Box<dyn Error + Send + Sync>>;
 
+const PENDING_TTL: Duration = Duration::from_secs(600);
+const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(900);
+const MIN_FILE_SIZE: u64 = 100;
+
 #[derive(Clone)]
 struct PendingAudio {
     path: PathBuf,
     file_name: String,
+    received_at: Instant,
 }
 
 pub fn first_time_setup() -> Result<EnvConfig> {
@@ -239,16 +246,18 @@ fn has_any_audio(msg: &Message) -> bool {
 async fn start_handler(bot: Bot, msg: Message) -> HandlerResult {
     let keyboard = InlineKeyboardMarkup::new(vec![
         vec![InlineKeyboardButton::callback(
-            "Transcribe Audio",
+            "🎤 Transcribe Audio",
             "menu:transcribe",
         )],
-        vec![InlineKeyboardButton::callback("Help", "menu:help")],
-        vec![InlineKeyboardButton::callback("My Settings", "menu:settings")],
+        vec![InlineKeyboardButton::callback("ℹ️ Help", "menu:help")],
+        vec![InlineKeyboardButton::callback("⚙️ My Settings", "menu:settings")],
     ]);
 
     bot.send_message(
         msg.chat.id,
-        "Welcome to AudioScribe!\n\nSend me an audio file (voice, audio, or document) and I will transcribe it.",
+        "Welcome to AudioScribe!\n\n\
+         Send me an audio file (voice, audio, or document) and I will transcribe it.\n\n\
+         Supported formats: mp3, wav, m4a, ogg, flac, opus.",
     )
     .reply_markup(keyboard)
     .await?;
@@ -265,7 +274,7 @@ async fn audio_handler(
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(0);
 
     if !is_allowed(&env, user_id) {
-        bot.send_message(msg.chat.id, "Access denied. This bot is private.")
+        bot.send_message(msg.chat.id, "🚫 Access denied. This bot is private.")
             .await?;
         return Ok(());
     }
@@ -273,26 +282,86 @@ async fn audio_handler(
     let (file_id, file_name) = match extract_file_info(&msg) {
         Ok(v) => v,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("{e}")).await?;
+            bot.send_message(msg.chat.id, format!("❌ {e}")).await?;
             return Ok(());
         }
     };
 
-    let file = bot.get_file(file_id).await?;
+    let file = match bot.get_file(file_id).await {
+        Ok(f) => f,
+        Err(e) => {
+            bot.send_message(
+                msg.chat.id,
+                format!("❌ Failed to get file info from Telegram: {e}"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
     let tmp_dir = std::env::temp_dir();
     let path = tmp_dir.join(format!("audioscribe_{}_{}", msg.chat.id.0, file_name));
 
-    let mut dst = tokio::fs::File::create(&path).await?;
-    bot.download_file(&file.path, &mut dst).await?;
+    let download_result: Result<(), anyhow::Error> = async {
+        let mut dst = tokio::fs::File::create(&path)
+            .await
+            .context("failed to create temp file")?;
+        bot.download_file(&file.path, &mut dst)
+            .await
+            .context("failed to download from Telegram")?;
+        Ok(())
+    }
+    .await;
 
-    pending
-        .lock()
-        .await
-        .insert(msg.chat.id, PendingAudio { path, file_name });
-
-    bot.send_message(msg.chat.id, "Audio received. Choose transcript format:")
-        .reply_markup(format_keyboard())
+    if let Err(e) = download_result {
+        let _ = tokio::fs::remove_file(&path).await;
+        bot.send_message(
+            msg.chat.id,
+            format!("❌ Download failed: {e:#}\nPlease try sending the file again."),
+        )
         .await?;
+        return Ok(());
+    }
+
+    let downloaded_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if downloaded_size < MIN_FILE_SIZE {
+        let _ = tokio::fs::remove_file(&path).await;
+        bot.send_message(
+            msg.chat.id,
+            "❌ File is empty or too small to transcribe. Please check the file and try again.",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut pending_lock = pending.lock().await;
+    if let Some(old) = pending_lock.remove(&msg.chat.id) {
+        let _ = tokio::fs::remove_file(&old.path).await;
+        bot.send_message(
+            msg.chat.id,
+            format!(
+                "ℹ️ Replaced previous pending file \"{}\" with the new one.",
+                old.file_name
+            ),
+        )
+        .await?;
+    }
+    pending_lock.insert(
+        msg.chat.id,
+        PendingAudio {
+            path,
+            file_name: file_name.clone(),
+            received_at: Instant::now(),
+        },
+    );
+    drop(pending_lock);
+
+    bot.send_message(
+        msg.chat.id,
+        format!("✅ Received \"{}\". Choose transcript format:", file_name),
+    )
+    .reply_markup(format_keyboard())
+    .await?;
 
     Ok(())
 }
@@ -314,7 +383,11 @@ async fn callback_handler(
     }
 
     let data = q.data.clone().unwrap_or_default();
-    let chat_id = q.message.as_ref().map(|m| m.chat().id).unwrap_or(ChatId(user_id));
+    let chat_id = q
+        .message
+        .as_ref()
+        .map(|m| m.chat().id)
+        .unwrap_or(ChatId(user_id));
 
     bot.answer_callback_query(q.id.clone()).await?;
 
@@ -322,7 +395,8 @@ async fn callback_handler(
         "menu:transcribe" => {
             bot.send_message(
                 chat_id,
-                "Send me a voice message, audio file, or document (mp3, wav, m4a, ogg, flac, opus).",
+                "Send me a voice message, audio file, or document \
+                 (mp3, wav, m4a, ogg, flac, opus).",
             )
             .await?;
         }
@@ -341,9 +415,22 @@ async fn callback_handler(
 
             bot.send_message(
                 chat_id,
-                format!("Settings\n\nMode: {mode_str}\nOwner ID: {owner}"),
+                format!("⚙️ Settings\n\nMode: {mode_str}\nOwner ID: {owner}"),
             )
             .await?;
+        }
+        "fmt:cancel" => {
+            let removed = pending.lock().await.remove(&chat_id);
+            if let Some(audio) = removed {
+                let _ = tokio::fs::remove_file(&audio.path).await;
+                bot.send_message(
+                    chat_id,
+                    format!("❌ Cancelled \"{}\". Send a new audio file anytime.", audio.file_name),
+                )
+                .await?;
+            } else {
+                bot.send_message(chat_id, "Nothing to cancel.").await?;
+            }
         }
         _ if data.starts_with("fmt:") => {
             let fmt = data[4..].to_string();
@@ -352,26 +439,89 @@ async fn callback_handler(
             let Some(audio) = audio else {
                 bot.send_message(
                     chat_id,
-                    "No pending audio. Please send an audio file first.",
+                    "⏱️ No pending audio. Please send an audio file first.",
                 )
                 .await?;
                 return Ok(());
             };
 
-            bot.send_message(chat_id, "Transcribing... Please wait.")
+            if audio.received_at.elapsed() > PENDING_TTL {
+                let _ = tokio::fs::remove_file(&audio.path).await;
+                bot.send_message(
+                    chat_id,
+                    "⏱️ Selection expired (over 10 minutes). Please send the audio file again.",
+                )
                 .await?;
+                return Ok(());
+            }
 
-            let transcriber = transcriber.clone();
-            let path = audio.path.clone();
+            bot.send_message(
+                chat_id,
+                format!(
+                    "⏳ Transcribing \"{}\"... Please wait, this may take several minutes.",
+                    audio.file_name
+                ),
+            )
+            .await?;
+
+            let transcriber_clone = transcriber.clone();
             let file_name = audio.file_name.clone();
+            let src_path = audio.path.clone();
 
-            let transcript = tokio::task::spawn_blocking(move || {
-                let t = transcriber.lock().unwrap();
-                t.transcribe(&path, "id", &file_name)
-            })
-            .await??;
+            let task = tokio::task::spawn_blocking(move || -> anyhow::Result<Transcript> {
+                let wav_path = src_path.with_extension("audioscribe.wav");
+                let conv_result = convert_to_wav(&src_path, &wav_path);
+                if let Err(e) = conv_result {
+                    let _ = std::fs::remove_file(&wav_path);
+                    return Err(e);
+                }
+                let t = transcriber_clone.lock().unwrap();
+                let result = t.transcribe(&wav_path, "id", &file_name);
+                let _ = std::fs::remove_file(&wav_path);
+                result
+            });
+
+            let result = tokio::time::timeout(TRANSCRIBE_TIMEOUT, task).await;
 
             let _ = tokio::fs::remove_file(&audio.path).await;
+
+            let transcript = match result {
+                Err(_elapsed) => {
+                    bot.send_message(
+                        chat_id,
+                        "⏱️ Transcription timed out (15 minute limit). \
+                         The audio may be too long. Please try a shorter clip.",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(Err(join_err)) => {
+                    bot.send_message(
+                        chat_id,
+                        format!("❌ Internal error during transcription: {join_err}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(Ok(Err(e))) => {
+                    bot.send_message(
+                        chat_id,
+                        format!("❌ Transcription failed: {e:#}\nPlease try another file."),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(Ok(Ok(t))) => t,
+            };
+
+            if transcript.segments.is_empty() {
+                bot.send_message(
+                    chat_id,
+                    "⚠️ No speech detected. The audio may be silent, music-only, \
+                     or of poor quality. Sending empty transcript files anyway.",
+                )
+                .await?;
+            }
 
             let tmp_dir = std::env::temp_dir();
             let stem = Path::new(&audio.file_name)
@@ -391,10 +541,22 @@ async fn callback_handler(
                 vec![fmt.to_lowercase()]
             };
 
-            for ext in formats {
+            if !transcript.segments.is_empty() {
+                bot.send_message(
+                    chat_id,
+                    format!(
+                        "✅ Transcription complete! Sending {} file(s)...",
+                        formats.len()
+                    ),
+                )
+                .await?;
+            }
+
+            let mut sent_count = 0;
+            for ext in &formats {
                 let out_path = tmp_dir.join(format!("{stem}.{ext}"));
 
-                let result = match ext.as_str() {
+                let write_result = match ext.as_str() {
                     "srt" => write_srt(&transcript, &out_path),
                     "vtt" => write_vtt(&transcript, &out_path),
                     "txt" => write_txt(&transcript, &out_path),
@@ -402,15 +564,34 @@ async fn callback_handler(
                     _ => continue,
                 };
 
-                if let Err(e) = result {
-                    bot.send_message(chat_id, format!("Failed to write {ext}: {e}"))
-                        .await?;
+                if let Err(e) = write_result {
+                    bot.send_message(
+                        chat_id,
+                        format!("❌ Failed to write .{ext}: {e:#}"),
+                    )
+                    .await?;
                     continue;
                 }
 
-                bot.send_document(chat_id, InputFile::file(&out_path))
-                    .await?;
+                match bot
+                    .send_document(chat_id, InputFile::file(&out_path))
+                    .await
+                {
+                    Ok(_) => sent_count += 1,
+                    Err(e) => {
+                        bot.send_message(
+                            chat_id,
+                            format!("❌ Failed to send .{ext}: {e}"),
+                        )
+                        .await?;
+                    }
+                }
                 let _ = tokio::fs::remove_file(&out_path).await;
+            }
+
+            if sent_count == 0 {
+                bot.send_message(chat_id, "❌ Could not send any transcript files.")
+                    .await?;
             }
         }
         _ => {}
@@ -435,58 +616,95 @@ fn extract_file_info(msg: &Message) -> Result<(FileId, String)> {
         let name = audio
             .file_name
             .clone()
+            .or_else(|| {
+                audio
+                    .mime_type
+                    .as_ref()
+                    .and_then(|m| infer_extension_from_mime(&m.to_string()))
+                    .map(|ext| format!("audio.{ext}"))
+            })
             .unwrap_or_else(|| "audio.mp3".to_string());
+
+        if !is_supported_audio_extension(Path::new(&name)) {
+            bail!(
+                "Unsupported audio format for \"{name}\". Supported: {}.",
+                SUPPORTED_AUDIO_EXTENSIONS.join(", ")
+            );
+        }
+
         return Ok((audio.file.id.clone(), name));
     }
 
     if let Some(doc) = msg.document() {
-        let name = doc
+        let raw_name = doc
             .file_name
             .clone()
-            .unwrap_or_else(|| "document.bin".to_string());
+            .unwrap_or_else(|| "document".to_string());
 
-        let ext = Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if !matches!(
-            ext.as_str(),
-            "mp3" | "wav" | "m4a" | "ogg" | "flac" | "opus"
-        ) {
+        let final_name = if is_supported_audio_extension(Path::new(&raw_name)) {
+            raw_name
+        } else if let Some(mime) = doc.mime_type.as_ref() {
+            match infer_extension_from_mime(&mime.to_string()) {
+                Some(ext) => {
+                    let stem = Path::new(&raw_name)
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    format!("{stem}.{ext}")
+                }
+                None => bail!(
+                    "Unsupported file type \"{raw_name}\". Supported: {}.",
+                    SUPPORTED_AUDIO_EXTENSIONS.join(", ")
+                ),
+            }
+        } else {
             bail!(
-                "Unsupported audio format. Supported: mp3, wav, m4a, ogg, flac, opus."
+                "Unsupported file type \"{raw_name}\". Supported: {}.",
+                SUPPORTED_AUDIO_EXTENSIONS.join(", ")
             );
-        }
+        };
 
-        return Ok((doc.file.id.clone(), name));
+        return Ok((doc.file.id.clone(), final_name));
     }
 
-    bail!("No audio file found. Please send a voice message, audio file, or document.")
+    bail!(
+        "No audio file found. Please send a voice message, audio, or document. \
+         Supported: {}.",
+        SUPPORTED_AUDIO_EXTENSIONS.join(", ")
+    )
 }
 
 fn format_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
         vec![
-            InlineKeyboardButton::callback("SRT", "fmt:SRT"),
-            InlineKeyboardButton::callback("VTT", "fmt:VTT"),
+            InlineKeyboardButton::callback("📄 SRT", "fmt:SRT"),
+            InlineKeyboardButton::callback("🌐 VTT", "fmt:VTT"),
         ],
         vec![
-            InlineKeyboardButton::callback("TXT", "fmt:TXT"),
-            InlineKeyboardButton::callback("JSON", "fmt:JSON"),
+            InlineKeyboardButton::callback("📝 TXT", "fmt:TXT"),
+            InlineKeyboardButton::callback("🔤 JSON", "fmt:JSON"),
         ],
-        vec![InlineKeyboardButton::callback("All Formats", "fmt:ALL")],
+        vec![
+            InlineKeyboardButton::callback("📦 All Formats", "fmt:ALL"),
+            InlineKeyboardButton::callback("❌ Cancel", "fmt:cancel"),
+        ],
     ])
 }
 
 const HELP_TEXT: &str = "\
-AudioScribe Help
+📖 AudioScribe Help
 
 1. Send a voice message, audio file, or document.
    Supported formats: mp3, wav, m4a, ogg, flac, opus.
 2. Tap a format button: SRT, VTT, TXT, JSON, or All Formats.
-3. Wait for transcription. The bot will send the transcript file(s).
+3. Wait for transcription (usually 30 sec - 5 minutes depending on length).
+4. The bot will send the transcript file(s) back as documents.
+
+Notes:
+- If a selection is left for more than 10 minutes, it expires.
+- Sending a new audio while one is pending replaces the old one.
+- Transcription is limited to 15 minutes per file.
 
 Commands:
 /start - Show the welcome menu

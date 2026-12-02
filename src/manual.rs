@@ -3,7 +3,8 @@ use dialoguer::{theme::ColorfulTheme, Input, MultiSelect, Select};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    ensure_ffmpeg, ensure_model, load_app_config, save_app_config, AppConfig,
+    ensure_ffmpeg, ensure_model, is_supported_audio_extension, load_app_config,
+    save_app_config, AppConfig, SUPPORTED_AUDIO_EXTENSIONS,
 };
 use crate::transcriber::{
     convert_to_wav, write_json, write_srt, write_txt, write_vtt, Transcriber,
@@ -39,7 +40,10 @@ pub async fn run_manual_mode() -> Result<()> {
         let files = collect_audio_files(&input_path)?;
 
         if files.is_empty() {
-            ui::error("No supported audio files found.");
+            ui::error(&format!(
+                "No supported audio files found. Supported: {}.",
+                SUPPORTED_AUDIO_EXTENSIONS.join(", ")
+            ));
             continue;
         }
 
@@ -48,6 +52,9 @@ pub async fn run_manual_mode() -> Result<()> {
                 "Found {} supported audio file(s) in folder.",
                 files.len()
             ));
+            for f in &files {
+                ui::info(&format!("  - {}", f.file_name().unwrap_or_default().to_string_lossy()));
+            }
             let proceed = Select::with_theme(&ColorfulTheme::default())
                 .with_prompt("Proceed with these files?")
                 .items(&["Yes", "No, choose another path"])
@@ -78,6 +85,7 @@ pub async fn run_manual_mode() -> Result<()> {
 
         let transcriber = Transcriber::new(&model_path)?;
         let mut success_count = 0;
+        let mut empty_count = 0;
 
         for file in &files {
             let original_name = file
@@ -97,6 +105,7 @@ pub async fn run_manual_mode() -> Result<()> {
             if let Err(e) = convert_to_wav(file, &wav_path) {
                 spinner.finish_and_clear();
                 ui::error(&format!("Failed to convert {original_name}: {e:#}"));
+                let _ = std::fs::remove_file(&wav_path);
                 continue;
             }
 
@@ -112,6 +121,13 @@ pub async fn run_manual_mode() -> Result<()> {
             };
             spinner.finish_and_clear();
             let _ = std::fs::remove_file(&wav_path);
+
+            if transcript.segments.is_empty() {
+                ui::warn(&format!(
+                    "No speech detected in {original_name} - audio may be silent or music-only."
+                ));
+                empty_count += 1;
+            }
 
             for fmt in &formats {
                 let out_path = output_dir.join(format!("{stem}.{}", fmt.extension()));
@@ -133,7 +149,11 @@ pub async fn run_manual_mode() -> Result<()> {
             success_count += 1;
         }
 
-        ui::success(&format!("Done: {success_count} file(s) transcribed."));
+        let mut summary = format!("Done: {success_count} file(s) transcribed.");
+        if empty_count > 0 {
+            summary.push_str(&format!(" ({empty_count} had no speech)"));
+        }
+        ui::success(&summary);
 
         let again = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Transcribe another file?")
@@ -162,7 +182,10 @@ fn prompt_input_path(config: &AppConfig) -> Result<PathBuf> {
             return Ok(path);
         }
 
-        ui::error("Path does not exist. Please try again.");
+        ui::error(&format!(
+            "Path does not exist: {}. Please try again.",
+            path.display()
+        ));
     }
 }
 
@@ -214,11 +237,13 @@ fn prompt_formats() -> Result<Vec<Format>> {
 
 fn collect_audio_files(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
-        if is_supported_audio(path) {
+        if is_supported_audio_extension(path) {
             return Ok(vec![path.to_path_buf()]);
         }
         bail!(
-            "Unsupported audio format. Supported formats: mp3, wav, m4a, ogg, flac, opus."
+            "Unsupported audio format for {}. Supported: {}.",
+            path.display(),
+            SUPPORTED_AUDIO_EXTENSIONS.join(", ")
         );
     }
 
@@ -229,7 +254,7 @@ fn collect_audio_files(path: &Path) -> Result<Vec<PathBuf>> {
         {
             let entry = entry?;
             let p = entry.path();
-            if p.is_file() && is_supported_audio(&p) {
+            if p.is_file() && is_supported_audio_extension(&p) {
                 files.push(p);
             }
         }
@@ -238,16 +263,4 @@ fn collect_audio_files(path: &Path) -> Result<Vec<PathBuf>> {
     }
 
     bail!("Path is neither a file nor a directory.");
-}
-
-fn is_supported_audio(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            matches!(
-                e.to_lowercase().as_str(),
-                "mp3" | "wav" | "m4a" | "ogg" | "flac" | "opus"
-            )
-        })
-        .unwrap_or(false)
 }
